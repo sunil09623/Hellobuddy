@@ -5,7 +5,6 @@ import http from 'node:http';
 import bcrypt from 'bcryptjs';
 import { randomBytes, randomInt } from 'node:crypto';
 import jwt from 'jsonwebtoken';
-import nodemailer from 'nodemailer';
 import { Server } from 'socket.io';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
@@ -101,38 +100,37 @@ app.get('/api/auth/providers', (_req, res) => res.json({
   google: Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET),
   facebook: Boolean(process.env.FACEBOOK_APP_ID && process.env.FACEBOOK_APP_SECRET)
 }));
-const getEmailTransport = () => {
-  const host = process.env.SMTP_HOST;
-  const port = Number(process.env.SMTP_PORT);
-  const from = process.env.SMTP_FROM;
-  if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || !from) return null;
-  const user = process.env.SMTP_USER;
-  const pass = process.env.SMTP_PASS;
-  return {
-    from,
-    transport: nodemailer.createTransport({
-      host,
-      port,
-      secure: process.env.SMTP_SECURE === 'true' || port === 465,
-      ...(user && pass ? { auth: { user, pass } } : {})
-    })
-  };
+type EmailConfig = { apiKey: string; from: string };
+const getEmailConfig = (): EmailConfig | null => {
+  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const from = process.env.RESEND_FROM?.trim();
+  return apiKey && from ? { apiKey, from } : null;
 };
-async function sendEmailCode(email: string, subject: string, heading: string, code: string) {
-  const config = getEmailTransport();
-  if (!config) return false;
-  try {
-    await config.transport.sendMail({
-      from: config.from,
-      to: email,
-      subject,
-      text: `${heading}: ${code}. The code expires in 10 minutes.`,
-      html: `<p>${heading}: <strong>${code}</strong>.</p><p>The code expires in 10 minutes.</p>`
-    });
-    return true;
-  } finally {
-    config.transport.close();
+async function sendEmail(config: EmailConfig, email: string, subject: string, text: string, html: string) {
+  const response = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${config.apiKey}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ from: config.from, to: [email], subject, text, html }),
+    signal: AbortSignal.timeout(15_000)
+  });
+  if (!response.ok) {
+    throw new Error(`Resend API request failed (${response.status}): ${await response.text()}`);
   }
+}
+async function sendEmailCode(email: string, subject: string, heading: string, code: string) {
+  const config = getEmailConfig();
+  if (!config) return false;
+  await sendEmail(
+    config,
+    email,
+    subject,
+    `${heading}: ${code}. The code expires in 10 minutes.`,
+    `<p>${heading}: <strong>${code}</strong>.</p><p>The code expires in 10 minutes.</p>`
+  );
+  return true;
 }
 async function clearExpiredRegistrationVerifications() {
   await prisma.registrationVerification.deleteMany({ where: { expiresAt: { lte: new Date() } } });
@@ -450,8 +448,8 @@ app.post('/api/users/me/email-verification/request', async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: 'Enter a valid email address' });
   const email = parsed.data.email.toLowerCase();
   if (email === user.email.toLowerCase()) return res.status(400).json({ error: 'Enter a different email address' });
-  const transportConfig = getEmailTransport();
-  if (!transportConfig) return res.status(503).json({ error: 'Email verification is not configured on the server' });
+  const emailConfig = getEmailConfig();
+  if (!emailConfig) return res.status(503).json({ error: 'Email verification is not configured on the server' });
   const emailOwner = await prisma.user.findUnique({ where: { email }, select: { id: true } });
   if (emailOwner && emailOwner.id !== user.id) return res.status(409).json({ error: 'That email address is already in use' });
   const previous = await prisma.emailVerification.findUnique({ where: { userId: user.id } });
@@ -462,13 +460,13 @@ app.post('/api/users/me/email-verification/request', async (req, res) => {
   const code = randomInt(100000, 1000000).toString();
   const codeHash = await bcrypt.hash(code, 10);
   try {
-    await transportConfig.transport.sendMail({
-      from: transportConfig.from,
-      to: email,
-      subject: 'Your HeyBuddy verification code',
-      text: `Your HeyBuddy email verification code is ${code}. It expires in 10 minutes.`,
-      html: `<p>Your HeyBuddy email verification code is <strong>${code}</strong>.</p><p>It expires in 10 minutes.</p>`
-    });
+    await sendEmail(
+      emailConfig,
+      email,
+      'Your HeyBuddy verification code',
+      `Your HeyBuddy email verification code is ${code}. It expires in 10 minutes.`,
+      `<p>Your HeyBuddy email verification code is <strong>${code}</strong>.</p><p>It expires in 10 minutes.</p>`
+    );
     await prisma.emailVerification.upsert({
       where: { userId: user.id },
       create: { userId: user.id, email, codeHash, expiresAt: new Date(now.getTime() + 10 * 60_000), lastSentAt: now },
@@ -478,8 +476,6 @@ app.post('/api/users/me/email-verification/request', async (req, res) => {
   } catch (error) {
     console.error('Unable to send email verification code', error);
     res.status(502).json({ error: 'Unable to send the verification email. Try again later.' });
-  } finally {
-    transportConfig.transport.close();
   }
 });
 app.post('/api/users/me/email-verification/verify', async (req, res) => {
