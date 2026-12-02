@@ -3,12 +3,13 @@ import express from 'express';
 import cors from 'cors';
 import http from 'node:http';
 import bcrypt from 'bcryptjs';
-import { randomInt } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import nodemailer from 'nodemailer';
 import { Server } from 'socket.io';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
+import { usernameCandidateFromEmail } from './auth-helpers.js';
 import { decideMessageDelivery } from './messaging-policy.js';
 
 const prisma = new PrismaClient();
@@ -20,7 +21,12 @@ const io = new Server(server, { cors: { origin: process.env.CLIENT_ORIGIN, crede
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-only-change-me';
 const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🎉', '🔥'] as const;
 const ENCRYPTED_MESSAGE_PREFIX = 'hb-e2ee:v1:';
+const GROUP_ENCRYPTED_MESSAGE_PREFIX = 'hb-e2ee-group:v1:';
 const ENCRYPTED_MESSAGE_SCHEMA = z.string().max(22_040).regex(/^hb-e2ee:v1:[A-Za-z0-9_-]{16}:[A-Za-z0-9_-]{22,22000}$/);
+const GROUP_ENVELOPES_SCHEMA = z.object({
+  version: z.literal(1),
+  envelopes: z.record(z.string().min(1), ENCRYPTED_MESSAGE_SCHEMA)
+}).strict();
 const ENCRYPTION_PUBLIC_KEY_SCHEMA = z.object({
   kty: z.literal('EC'),
   crv: z.literal('P-256'),
@@ -49,6 +55,24 @@ const PROFILE_SELECT = {
 } as const;
 type AuthUser = { id: string; username: string; email: string };
 type ReactionSummary = { emoji: string; count: number; reactedByMe: boolean };
+type GroupEnvelopes = z.infer<typeof GROUP_ENVELOPES_SCHEMA>;
+const parseGroupEnvelopes = (body: string): GroupEnvelopes | null => {
+  if (!body.startsWith(GROUP_ENCRYPTED_MESSAGE_PREFIX)) return null;
+  try {
+    const parsed: unknown = JSON.parse(body.slice(GROUP_ENCRYPTED_MESSAGE_PREFIX.length));
+    const result = GROUP_ENVELOPES_SCHEMA.safeParse(parsed);
+    return result.success ? result.data : null;
+  } catch {
+    return null;
+  }
+};
+async function notifyGroupMembers(conversationId: string, event: string, payload: object) {
+  const members = await prisma.conversationMember.findMany({
+    where: { conversationId, status: 'ACCEPTED' },
+    select: { userId: true }
+  });
+  for (const member of members) io.to(`user:${member.userId}`).emit(event, payload);
+}
 const summarizeReactions = (reactions: { emoji: string; userId: string }[], userId: string): ReactionSummary[] => {
   const grouped = new Map<string, { count: number; reactedByMe: boolean }>();
   for (const reaction of reactions) {
@@ -65,15 +89,6 @@ const auth = (token?: string): AuthUser | null => {
 };
 const tokenFor = (u: AuthUser) => jwt.sign(u, JWT_SECRET, { expiresIn: '7d' });
 app.get('/health', (_req, res) => res.json({ ok: true }));
-app.post('/api/auth/register', async (req, res) => {
-  const schema = z.object({ email: z.string().email().max(254), username: z.string().min(3).max(24).regex(/^[a-zA-Z0-9_]+$/), password: z.string().min(10).max(100) });
-  const parsed = schema.safeParse(req.body); if (!parsed.success) return res.status(400).json({ error: 'Invalid registration data' });
-  try {
-    const hash = await bcrypt.hash(parsed.data.password, 12);
-    const user = await prisma.user.create({ data: { email: parsed.data.email.trim().toLowerCase(), username: parsed.data.username.trim(), passwordHash: hash }, select: PROFILE_SELECT });
-    const token = tokenFor({ id: user.id, username: user.username, email: user.email }); res.cookie('chat_token', token, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 7 * 86400000 }); res.json({ user, token });
-  } catch { res.status(409).json({ error: 'Email or username already exists' }); }
-});
 app.post('/api/auth/login', async (req, res) => {
   const parsed = z.object({ email: z.string().email(), password: z.string().min(1) }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid login' });
@@ -82,6 +97,10 @@ app.post('/api/auth/login', async (req, res) => {
   const { passwordHash: _passwordHash, ...safeUser } = user; const token = tokenFor({ id: user.id, username: user.username, email: user.email });
   res.cookie('chat_token', token, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 7 * 86400000 }); res.json({ user: safeUser, token });
 });
+app.get('/api/auth/providers', (_req, res) => res.json({
+  google: Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET),
+  facebook: Boolean(process.env.FACEBOOK_APP_ID && process.env.FACEBOOK_APP_SECRET)
+}));
 const getEmailTransport = () => {
   const host = process.env.SMTP_HOST;
   const port = Number(process.env.SMTP_PORT);
@@ -99,6 +118,331 @@ const getEmailTransport = () => {
     })
   };
 };
+async function sendEmailCode(email: string, subject: string, heading: string, code: string) {
+  const config = getEmailTransport();
+  if (!config) return false;
+  try {
+    await config.transport.sendMail({
+      from: config.from,
+      to: email,
+      subject,
+      text: `${heading}: ${code}. The code expires in 10 minutes.`,
+      html: `<p>${heading}: <strong>${code}</strong>.</p><p>The code expires in 10 minutes.</p>`
+    });
+    return true;
+  } finally {
+    config.transport.close();
+  }
+}
+async function clearExpiredRegistrationVerifications() {
+  await prisma.registrationVerification.deleteMany({ where: { expiresAt: { lte: new Date() } } });
+}
+app.post('/api/auth/register/request', async (req, res) => {
+  const parsed = z.object({
+    email: z.string().trim().email().max(254),
+    username: z.string().trim().min(3).max(24).regex(/^[a-zA-Z0-9_]+$/),
+    password: z.string().min(10).max(100)
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Enter a valid email, username, and password' });
+  await clearExpiredRegistrationVerifications();
+  const email = parsed.data.email.toLowerCase();
+  const username = parsed.data.username.toLowerCase();
+  if (await prisma.user.findUnique({ where: { email }, select: { id: true } })) {
+    return res.status(409).json({ error: 'An account already uses this email. Reset your password to sign in.' });
+  }
+  if (await prisma.user.findFirst({ where: { username: { equals: username, mode: 'insensitive' } }, select: { id: true } })) {
+    return res.status(409).json({ error: 'That username is already taken' });
+  }
+  if (await prisma.registrationVerification.findFirst({ where: { username: { equals: username, mode: 'insensitive' }, email: { not: email } }, select: { email: true } })) {
+    return res.status(409).json({ error: 'That username is already being used by another registration' });
+  }
+  const existing = await prisma.registrationVerification.findUnique({ where: { email } });
+  if (existing && Date.now() - existing.lastSentAt.getTime() < 60_000) {
+    return res.status(429).json({ error: 'Wait before requesting another verification code' });
+  }
+  const code = randomInt(100000, 1000000).toString();
+  const [passwordHash, codeHash] = await Promise.all([bcrypt.hash(parsed.data.password, 12), bcrypt.hash(code, 10)]);
+  try {
+    if (!await sendEmailCode(email, 'Verify your HeyBuddy account', 'Your HeyBuddy registration code', code)) {
+      return res.status(503).json({ error: 'Email delivery is not configured on the server' });
+    }
+    await prisma.registrationVerification.upsert({
+      where: { email },
+      create: { email, username, passwordHash, codeHash, expiresAt: new Date(Date.now() + 10 * 60_000), lastSentAt: new Date() },
+      update: { username, passwordHash, codeHash, expiresAt: new Date(Date.now() + 10 * 60_000), lastSentAt: new Date(), attempts: 0 }
+    });
+    res.json({ message: 'Verification code sent. It expires in 10 minutes.' });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      return res.status(409).json({ error: 'That username is already being used by another registration' });
+    }
+    console.error('Unable to request registration verification', error);
+    res.status(500).json({ error: 'Unable to send the verification code' });
+  }
+});
+app.post('/api/auth/register/verify', async (req, res) => {
+  const parsed = z.object({
+    email: z.string().trim().email().max(254),
+    code: z.string().regex(/^\d{6}$/)
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Enter the email address and six-digit verification code' });
+  const email = parsed.data.email.toLowerCase();
+  const pending = await prisma.registrationVerification.findUnique({ where: { email } });
+  if (!pending || pending.expiresAt <= new Date()) return res.status(400).json({ error: 'The registration code is invalid or expired' });
+  if (pending.attempts >= 5) return res.status(429).json({ error: 'Too many incorrect codes. Request a new code.' });
+  if (!await bcrypt.compare(parsed.data.code, pending.codeHash)) {
+    await prisma.registrationVerification.update({ where: { email }, data: { attempts: { increment: 1 } } });
+    return res.status(400).json({ error: 'The verification code is incorrect' });
+  }
+  try {
+    const user = await prisma.$transaction(async transaction => {
+      const created = await transaction.user.create({
+        data: { email, username: pending.username, passwordHash: pending.passwordHash },
+        select: PROFILE_SELECT
+      });
+      await transaction.registrationVerification.delete({ where: { email } });
+      return created;
+    });
+    const token = tokenFor({ id: user.id, username: user.username, email: user.email });
+    res.cookie('chat_token', token, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 7 * 86400000 });
+    res.status(201).json({ user, token });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      return res.status(409).json({ error: 'That email or username is already in use. If the email exists, reset your password.' });
+    }
+    console.error('Unable to complete registration', error);
+    res.status(500).json({ error: 'Unable to complete registration' });
+  }
+});
+app.post('/api/auth/password-reset/request', async (req, res) => {
+  const parsed = z.object({ email: z.string().trim().email().max(254) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Enter a valid email address' });
+  const message = 'If an account exists for that email, a password reset code has been sent.';
+  const account = await prisma.user.findUnique({ where: { email: parsed.data.email.toLowerCase() }, select: { id: true, email: true } });
+  if (!account) return res.json({ message });
+  const existing = await prisma.passwordResetVerification.findUnique({ where: { userId: account.id } });
+  if (existing && Date.now() - existing.lastSentAt.getTime() < 60_000) return res.json({ message });
+  const code = randomInt(100000, 1000000).toString();
+  const codeHash = await bcrypt.hash(code, 10);
+  try {
+    if (!await sendEmailCode(account.email, 'Reset your HeyBuddy password', 'Your HeyBuddy password reset code', code)) {
+      return res.status(503).json({ error: 'Email delivery is not configured on the server' });
+    }
+    await prisma.passwordResetVerification.upsert({
+      where: { userId: account.id },
+      create: { userId: account.id, codeHash, expiresAt: new Date(Date.now() + 10 * 60_000), lastSentAt: new Date() },
+      update: { codeHash, expiresAt: new Date(Date.now() + 10 * 60_000), lastSentAt: new Date(), attempts: 0 }
+    });
+    res.json({ message });
+  } catch (error) {
+    console.error('Unable to request password reset', error);
+    res.status(502).json({ error: 'Unable to send the password reset email' });
+  }
+});
+app.post('/api/auth/password-reset/verify', async (req, res) => {
+  const parsed = z.object({
+    email: z.string().trim().email().max(254),
+    code: z.string().regex(/^\d{6}$/),
+    password: z.string().min(10).max(100)
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Enter a valid email, six-digit code, and password of at least 10 characters' });
+  const user = await prisma.user.findUnique({ where: { email: parsed.data.email.toLowerCase() }, select: { id: true } });
+  if (!user) return res.status(400).json({ error: 'The reset code is invalid or expired' });
+  const verification = await prisma.passwordResetVerification.findUnique({ where: { userId: user.id } });
+  if (!verification || verification.expiresAt <= new Date()) return res.status(400).json({ error: 'The reset code is invalid or expired' });
+  if (verification.attempts >= 5) return res.status(429).json({ error: 'Too many incorrect codes. Request a new code.' });
+  if (!await bcrypt.compare(parsed.data.code, verification.codeHash)) {
+    await prisma.passwordResetVerification.update({ where: { userId: user.id }, data: { attempts: { increment: 1 } } });
+    return res.status(400).json({ error: 'The reset code is incorrect' });
+  }
+  const passwordHash = await bcrypt.hash(parsed.data.password, 12);
+  await prisma.$transaction([
+    prisma.user.update({ where: { id: user.id }, data: { passwordHash } }),
+    prisma.passwordResetVerification.delete({ where: { userId: user.id } })
+  ]);
+  res.json({ message: 'Password reset successfully. You can now sign in.' });
+});
+const getOAuthConfig = (provider: 'google' | 'facebook') => {
+  const clientId = provider === 'google' ? process.env.GOOGLE_CLIENT_ID : process.env.FACEBOOK_APP_ID;
+  const clientSecret = provider === 'google' ? process.env.GOOGLE_CLIENT_SECRET : process.env.FACEBOOK_APP_SECRET;
+  if (!clientId || !clientSecret) return null;
+  return { clientId, clientSecret };
+};
+const oauthProvider = (provider: 'google' | 'facebook') => provider === 'google' ? 'GOOGLE' as const : 'FACEBOOK' as const;
+const parseCookies = (header = '') => Object.fromEntries(header.split(';').map(part => {
+  const separator = part.indexOf('=');
+  return separator < 0 ? ['', ''] : [part.slice(0, separator).trim(), part.slice(separator + 1).trim()];
+}));
+function oauthCallbackUrl(provider: 'google' | 'facebook', req: express.Request) {
+  const origin = (process.env.SERVER_ORIGIN || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+  return `${origin}/api/auth/${provider}/callback`;
+}
+async function findAvailableUsername(email: string) {
+  await clearExpiredRegistrationVerifications();
+  for (let suffix = 0; suffix < 10_000; suffix += 1) {
+    const candidate = usernameCandidateFromEmail(email, suffix);
+    const [existingUser, pendingRegistration] = await Promise.all([
+      prisma.user.findFirst({ where: { username: { equals: candidate, mode: 'insensitive' } }, select: { id: true } }),
+      prisma.registrationVerification.findFirst({ where: { username: { equals: candidate, mode: 'insensitive' } }, select: { email: true } })
+    ]);
+    if (!existingUser && !pendingRegistration) return candidate;
+  }
+  throw new Error('Unable to allocate a unique username');
+}
+app.get('/api/auth/google/start', (req, res) => beginOAuth('google', req, res));
+app.get('/api/auth/facebook/start', (req, res) => beginOAuth('facebook', req, res));
+function beginOAuth(provider: 'google' | 'facebook', req: express.Request, res: express.Response) {
+  const config = getOAuthConfig(provider);
+  if (!config) return res.status(503).json({ error: `${provider} sign-in is not configured` });
+  const state = randomBytes(32).toString('base64url');
+  const cookieName = `oauth_state_${provider}`;
+  res.cookie(cookieName, state, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 10 * 60_000 });
+  const callback = oauthCallbackUrl(provider, req);
+  const authorizeUrl = provider === 'google'
+    ? new URL('https://accounts.google.com/o/oauth2/v2/auth')
+    : new URL('https://www.facebook.com/v19.0/dialog/oauth');
+  authorizeUrl.searchParams.set('client_id', config.clientId);
+  authorizeUrl.searchParams.set('redirect_uri', callback);
+  authorizeUrl.searchParams.set('response_type', 'code');
+  authorizeUrl.searchParams.set('scope', provider === 'google' ? 'openid email profile' : 'email,public_profile');
+  authorizeUrl.searchParams.set('state', state);
+  res.redirect(authorizeUrl.toString());
+}
+app.get('/api/auth/google/callback', (req, res) => void finishOAuth('google', req, res));
+app.get('/api/auth/facebook/callback', (req, res) => void finishOAuth('facebook', req, res));
+async function finishOAuth(provider: 'google' | 'facebook', req: express.Request, res: express.Response) {
+  const clientOrigin = (process.env.CLIENT_ORIGIN || '').replace(/\/+$/, '');
+  const redirectFailure = () => res.redirect(`${clientOrigin}/#oauth_error=Sign-in%20could%20not%20be%20completed`);
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieName = `oauth_state_${provider}`;
+  const state = typeof req.query.state === 'string' ? req.query.state : '';
+  if (!state || !cookies[cookieName] || state !== cookies[cookieName]) return redirectFailure();
+  res.clearCookie(cookieName, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production' });
+  if (typeof req.query.code !== 'string' || req.query.error) return redirectFailure();
+  const config = getOAuthConfig(provider);
+  if (!config) return redirectFailure();
+  try {
+    const redirectUri = oauthCallbackUrl(provider, req);
+    const tokenUrl = provider === 'google'
+      ? 'https://oauth2.googleapis.com/token'
+      : 'https://graph.facebook.com/v19.0/oauth/access_token';
+    const tokenResponse = await fetch(tokenUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: config.clientId,
+        client_secret: config.clientSecret,
+        code: req.query.code,
+        redirect_uri: redirectUri,
+        grant_type: 'authorization_code'
+      })
+    });
+    const tokenData = await tokenResponse.json() as { access_token?: string; error?: { message?: string } };
+    if (!tokenResponse.ok || !tokenData.access_token) throw new Error('OAuth token exchange failed');
+    const userInfoUrl = provider === 'google'
+      ? 'https://openidconnect.googleapis.com/v1/userinfo'
+      : `https://graph.facebook.com/me?fields=id,email,first_name,last_name&access_token=${encodeURIComponent(tokenData.access_token)}`;
+    const userInfoResponse = await fetch(userInfoUrl, {
+      headers: provider === 'google' ? { Authorization: `Bearer ${tokenData.access_token}` } : undefined
+    });
+    const userInfo = await userInfoResponse.json() as {
+      sub?: string; id?: string; email?: string; email_verified?: boolean;
+      given_name?: string; family_name?: string; first_name?: string; last_name?: string;
+    };
+    if (!userInfoResponse.ok || !userInfo.email || !userInfo.email_verified && provider === 'google') {
+      throw new Error('OAuth provider did not return a verified email');
+    }
+    const providerUserId = provider === 'google' ? userInfo.sub : userInfo.id;
+    if (!providerUserId) throw new Error('OAuth provider returned no account identifier');
+    const providerName = oauthProvider(provider);
+    let account = await prisma.oAuthAccount.findUnique({
+      where: { provider_providerUserId: { provider: providerName, providerUserId } },
+      include: { user: { select: PROFILE_SELECT } }
+    });
+    let profile = account?.user;
+    if (!profile) {
+      const email = userInfo.email.trim().toLowerCase();
+      const existingUser = await prisma.user.findUnique({ where: { email }, select: PROFILE_SELECT });
+      if (existingUser) {
+        await prisma.oAuthAccount.create({ data: { provider: providerName, providerUserId, userId: existingUser.id } });
+        profile = existingUser;
+      } else {
+        const username = await findAvailableUsername(email);
+        const passwordHash = await bcrypt.hash(randomBytes(48).toString('hex'), 12);
+        profile = await prisma.user.create({
+          data: {
+            email,
+            username,
+            passwordHash,
+            firstName: userInfo.given_name || userInfo.first_name || null,
+            lastName: userInfo.family_name || userInfo.last_name || null,
+            oauthAccounts: { create: { provider: providerName, providerUserId } }
+          },
+          select: PROFILE_SELECT
+        });
+      }
+    }
+    const token = tokenFor({ id: profile.id, username: profile.username, email: profile.email });
+    res.redirect(`${clientOrigin}/#oauth_token=${encodeURIComponent(token)}`);
+  } catch (error) {
+    console.error(`Unable to complete ${provider} sign-in`, error);
+    redirectFailure();
+  }
+}
+app.get('/api/users/me', async (req, res) => {
+  const user = auth(req.headers.authorization?.replace(/^Bearer /, ''));
+  if (!user) return res.status(401).json({ error: 'Unauthorized' });
+  const profile = await prisma.user.findUnique({ where: { id: user.id }, select: PROFILE_SELECT });
+  if (!profile) return res.status(404).json({ error: 'Account not found' });
+  res.json({ user: profile });
+});
+app.patch('/api/users/me/password', async (req, res) => {
+  const user = auth(req.headers.authorization?.replace(/^Bearer /, ''));
+  if (!user) return res.status(401).json({ error: 'Unauthorized' });
+  const parsed = z.object({
+    currentPassword: z.string().min(1).max(100),
+    newPassword: z.string().min(10).max(100),
+    publicKey: ENCRYPTION_PUBLIC_KEY_SCHEMA.optional(),
+    wrappedPrivateKey: WRAPPED_PRIVATE_KEY_SCHEMA.optional()
+  }).strict().refine(value => Boolean(value.publicKey) === Boolean(value.wrappedPrivateKey)).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Enter your current password and a new password of at least 10 characters' });
+  const record = await prisma.user.findUnique({ where: { id: user.id }, select: { passwordHash: true } });
+  if (!record || !await bcrypt.compare(parsed.data.currentPassword, record.passwordHash)) {
+    return res.status(400).json({ error: 'Current password is incorrect' });
+  }
+  const passwordHash = await bcrypt.hash(parsed.data.newPassword, 12);
+  try {
+    await prisma.$transaction(async transaction => {
+      const updated = await transaction.user.updateMany({
+        where: { id: user.id, passwordHash: record.passwordHash },
+        data: { passwordHash }
+      });
+      if (updated.count !== 1) throw new Error('PASSWORD_CHANGED');
+      if (parsed.data.wrappedPrivateKey) {
+        const [encryptionKey] = await transaction.$queryRaw<{ encryptionPublicKey: string | null }[]>`
+          SELECT "encryptionPublicKey" FROM "User" WHERE "id" = ${user.id} FOR UPDATE
+        `;
+        if (!encryptionKey?.encryptionPublicKey) throw new Error('ENCRYPTION_KEY_NOT_FOUND');
+        const savedPublicKey = ENCRYPTION_PUBLIC_KEY_SCHEMA.parse(JSON.parse(encryptionKey.encryptionPublicKey));
+        if (savedPublicKey.x !== parsed.data.publicKey?.x || savedPublicKey.y !== parsed.data.publicKey?.y) {
+          throw new Error('ENCRYPTION_KEY_CHANGED');
+        }
+        await transaction.$executeRaw`
+          UPDATE "User"
+          SET "encryptionPrivateKeyBackup" = ${JSON.stringify(parsed.data.wrappedPrivateKey)}
+          WHERE "id" = ${user.id}
+        `;
+      }
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message === 'PASSWORD_CHANGED') return res.status(409).json({ error: 'Password changed in another session. Sign in again.' });
+    if (error instanceof Error && error.message === 'ENCRYPTION_KEY_NOT_FOUND') return res.status(409).json({ error: 'Encryption key is not configured for this account' });
+    if (error instanceof Error && error.message === 'ENCRYPTION_KEY_CHANGED') return res.status(409).json({ error: 'Encryption key changed. Reload your profile and try again.' });
+    console.error('Unable to update password', error);
+    return res.status(500).json({ error: 'Unable to update password' });
+  }
+  res.json({ message: 'Password updated successfully' });
+});
 app.post('/api/users/me/email-verification/request', async (req, res) => {
   const user = auth(req.headers.authorization?.replace(/^Bearer /, ''));
   if (!user) return res.status(401).json({ error: 'Unauthorized' });
@@ -179,11 +523,20 @@ const updateProfile: express.RequestHandler = async (req, res) => {
   }).refine(data => Object.keys(data).length > 0).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Enter valid profile details' });
   const targetEmail = parsed.data.email?.toLowerCase();
+  const targetUsername = parsed.data.username?.toLowerCase();
   const emailChanged = targetEmail !== undefined && targetEmail !== user.email.toLowerCase();
   if (emailChanged && !targetEmail) return res.status(400).json({ error: 'Enter a valid email address' });
+  if (targetUsername !== undefined) {
+    await clearExpiredRegistrationVerifications();
+    const [usernameOwner, pendingUsername] = await Promise.all([
+      prisma.user.findFirst({ where: { id: { not: user.id }, username: { equals: targetUsername, mode: 'insensitive' } }, select: { id: true } }),
+      prisma.registrationVerification.findFirst({ where: { username: { equals: targetUsername, mode: 'insensitive' } }, select: { email: true } })
+    ]);
+    if (usernameOwner || pendingUsername) return res.status(409).json({ error: 'That username is already in use' });
+  }
   try {
     const data: Prisma.UserUpdateInput = {};
-    if (parsed.data.username !== undefined) data.username = parsed.data.username;
+    if (targetUsername !== undefined) data.username = targetUsername;
     if (parsed.data.phoneNumber !== undefined) data.phoneNumber = parsed.data.phoneNumber || null;
     if (parsed.data.firstName !== undefined) data.firstName = parsed.data.firstName || null;
     if (parsed.data.lastName !== undefined) data.lastName = parsed.data.lastName || null;
@@ -412,7 +765,7 @@ app.post('/api/conversations', async (req, res) => {
   const user = auth(req.headers.authorization?.replace(/^Bearer /, '')); if (!user) return res.status(401).json({ error: 'Unauthorized' });
   const parsed = z.object({ recipientId: z.string() }).safeParse(req.body); if (!parsed.success || parsed.data.recipientId === user.id) return res.status(400).json({ error: 'Invalid recipient' });
   const recipient = await prisma.user.findUnique({ where: { id: parsed.data.recipientId } }); if (!recipient) return res.status(404).json({ error: 'User not found' });
-  const existing = await prisma.conversation.findFirst({ where: { messages: { some: {} }, members: { every: { userId: { in: [user.id, recipient.id] } } }, OR: [{ request: { is: null } }, { request: { is: { status: 'ACCEPTED' } } }], AND: [{ members: { some: { userId: user.id } } }, { members: { some: { userId: recipient.id } } }] } });
+  const existing = await prisma.conversation.findFirst({ where: { type: 'DIRECT', messages: { some: {} }, members: { every: { userId: { in: [user.id, recipient.id] } } }, OR: [{ request: { is: null } }, { request: { is: { status: 'ACCEPTED' } } }], AND: [{ members: { some: { userId: user.id } } }, { members: { some: { userId: recipient.id } } }] } });
   if (!existing) {
     const block = await prisma.userBlock.findFirst({ where: { OR: [{ blockerId: user.id, blockedId: recipient.id }, { blockerId: recipient.id, blockedId: user.id }] } });
     if (block) return res.status(403).json({ error: 'Messaging is unavailable for this contact' });
@@ -425,16 +778,33 @@ app.post('/api/conversations', async (req, res) => {
 app.get('/api/conversations', async (req, res) => {
   const user = auth(req.headers.authorization?.replace(/^Bearer /, '')); if (!user) return res.status(401).json({ error: 'Unauthorized' });
   const convos = await prisma.conversation.findMany({
-    where: { members: { some: { userId: user.id } }, messages: { some: {} }, OR: [{ request: { is: null } }, { request: { is: { status: 'ACCEPTED' } } }] },
-    include: { members: { include: { user: { select: { id: true, username: true } } } } },
+    where: {
+      members: { some: { userId: user.id, status: 'ACCEPTED' } },
+      OR: [
+        { type: 'GROUP' },
+        { type: 'DIRECT', messages: { some: {} }, OR: [{ request: { is: null } }, { request: { is: { status: 'ACCEPTED' } } }] }
+      ]
+    },
+    include: { members: { include: { user: { select: { id: true, username: true, avatarData: true, avatarColor: true } } } } },
     orderBy: { createdAt: 'desc' }
   });
-  const otherIds = convos.flatMap(convo => convo.members.filter(member => member.userId !== user.id).map(member => member.userId));
+  const otherIds = convos.filter(convo => convo.type === 'DIRECT').flatMap(convo => convo.members.filter(member => member.userId !== user.id).map(member => member.userId));
   const blocks = await prisma.userBlock.findMany({
     where: { OR: [{ blockerId: user.id, blockedId: { in: otherIds } }, { blockedId: user.id, blockerId: { in: otherIds } }] }
   });
   const unreadCounts = await Promise.all(convos.map(convo => {
     const currentMember = convo.members.find(member => member.userId === user.id);
+    if (convo.type === 'GROUP') {
+      return prisma.message.count({
+        where: {
+          conversationId: convo.id,
+          senderId: { not: user.id },
+          receipts: { some: { userId: user.id, readAt: null } },
+          ...(currentMember?.joinedAt ? { createdAt: { gte: currentMember.joinedAt } } : {}),
+          ...(currentMember?.clearedAt ? { createdAt: { gt: currentMember.clearedAt } } : {})
+        }
+      });
+    }
     const peerIds = convo.members.filter(member => member.userId !== user.id).map(member => member.userId);
     const blockedByMeIds = blocks.filter(block => block.blockerId === user.id && peerIds.includes(block.blockedId)).map(block => block.blockedId);
     return prisma.message.count({
@@ -454,16 +824,244 @@ app.get('/api/conversations', async (req, res) => {
     ...convo,
     unreadCount: unreadCounts[index],
     members: convo.members.map(member => member.userId === user.id ? member : { ...member, clearedAt: null, deletedAt: null }),
-    blockedByMe: blocks.some(block => block.blockerId === user.id && convo.members.some(member => member.userId === block.blockedId)),
-    blockedMe: blocks.some(block => block.blockedId === user.id && convo.members.some(member => member.userId === block.blockerId)),
-    blocked: blocks.some(block => convo.members.some(member => member.userId !== user.id && (member.userId === block.blockedId || member.userId === block.blockerId)))
+    blockedByMe: convo.type === 'DIRECT' && blocks.some(block => block.blockerId === user.id && convo.members.some(member => member.userId === block.blockedId)),
+    blockedMe: convo.type === 'DIRECT' && blocks.some(block => block.blockedId === user.id && convo.members.some(member => member.userId === block.blockerId)),
+    blocked: convo.type === 'DIRECT' && blocks.some(block => convo.members.some(member => member.userId !== user.id && (member.userId === block.blockedId || member.userId === block.blockerId)))
   })));
+});
+app.post('/api/groups', async (req, res) => {
+  const user = auth(req.headers.authorization?.replace(/^Bearer /, ''));
+  if (!user) return res.status(401).json({ error: 'Unauthorized' });
+  const parsed = z.object({
+    name: z.string().trim().min(1).max(80),
+    icon: z.string().min(1).max(16),
+    color: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+    memberIds: z.array(z.string().min(1)).min(1)
+  }).strict().safeParse(req.body);
+  if (!parsed.success || new Set(parsed.data?.memberIds || []).size !== parsed.data?.memberIds.length || parsed.data?.memberIds.includes(user.id)) {
+    return res.status(400).json({ error: 'A name, icon, color, and unique invitees are required' });
+  }
+  try {
+    const invitees = await prisma.user.findMany({
+      where: { id: { in: parsed.data.memberIds } },
+      select: { id: true }
+    });
+    if (invitees.length !== parsed.data.memberIds.length) return res.status(404).json({ error: 'One or more invited users were not found' });
+    const group = await prisma.conversation.create({
+      data: {
+        type: 'GROUP',
+        name: parsed.data.name,
+        icon: parsed.data.icon,
+        color: parsed.data.color,
+        members: {
+          create: [
+            { userId: user.id, status: 'ACCEPTED', role: 'ADMIN' },
+            ...invitees.map(invitee => ({ userId: invitee.id, status: 'PENDING' as const, role: 'MEMBER' as const }))
+          ]
+        }
+      },
+      include: { members: { include: { user: { select: { id: true, username: true, avatarData: true, avatarColor: true } } } } }
+    });
+    for (const invitee of invitees) io.to(`user:${invitee.id}`).emit('group:invitation:new', { conversationId: group.id });
+    res.status(201).json(group);
+  } catch (error) {
+    console.error('Unable to create group', error);
+    res.status(500).json({ error: 'Unable to create group' });
+  }
+});
+app.get('/api/groups/invitations', async (req, res) => {
+  const user = auth(req.headers.authorization?.replace(/^Bearer /, ''));
+  if (!user) return res.status(401).json({ error: 'Unauthorized' });
+  try {
+    const invitations = await prisma.conversationMember.findMany({
+      where: { userId: user.id, status: 'PENDING', conversation: { type: 'GROUP' } },
+      include: {
+        conversation: {
+          include: {
+            members: {
+              where: { status: 'ACCEPTED', role: 'ADMIN' },
+              include: { user: { select: { id: true, username: true } } }
+            }
+          }
+        }
+      },
+      orderBy: { joinedAt: 'desc' }
+    });
+    res.json(invitations.map(invitation => ({
+      id: invitation.conversation.id,
+      name: invitation.conversation.name,
+      icon: invitation.conversation.icon,
+      color: invitation.conversation.color,
+      createdAt: invitation.conversation.createdAt,
+      admins: invitation.conversation.members.map(member => member.user)
+    })));
+  } catch (error) {
+    console.error('Unable to load group invitations', error);
+    res.status(500).json({ error: 'Unable to load group invitations' });
+  }
+});
+app.post('/api/groups/:id/invitation-response', async (req, res) => {
+  const user = auth(req.headers.authorization?.replace(/^Bearer /, ''));
+  if (!user) return res.status(401).json({ error: 'Unauthorized' });
+  const parsed = z.object({ accept: z.boolean() }).strict().safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Choose whether to accept this group invitation' });
+  const membership = await prisma.conversationMember.findUnique({
+    where: { conversationId_userId: { conversationId: req.params.id, userId: user.id } },
+    include: { conversation: { select: { type: true } } }
+  });
+  if (!membership || membership.conversation.type !== 'GROUP' || membership.status !== 'PENDING') {
+    return res.status(404).json({ error: 'Group invitation not found' });
+  }
+  try {
+    await prisma.conversationMember.update({
+      where: { conversationId_userId: { conversationId: req.params.id, userId: user.id } },
+      data: parsed.data.accept
+        ? { status: 'ACCEPTED', joinedAt: new Date(), canSend: true }
+        : { status: 'DECLINED' }
+    });
+    io.to(`user:${user.id}`).emit('group:invitation:update', { conversationId: req.params.id });
+    if (parsed.data.accept) await notifyGroupMembers(req.params.id, 'group:updated', { conversationId: req.params.id });
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Unable to respond to group invitation', error);
+    res.status(500).json({ error: 'Unable to respond to group invitation' });
+  }
+});
+app.post('/api/groups/:id/invitations', async (req, res) => {
+  const user = auth(req.headers.authorization?.replace(/^Bearer /, ''));
+  if (!user) return res.status(401).json({ error: 'Unauthorized' });
+  const parsed = z.object({ userIds: z.array(z.string().min(1)).min(1) }).strict().safeParse(req.body);
+  if (!parsed.success || new Set(parsed.data?.userIds || []).size !== parsed.data?.userIds.length || parsed.data?.userIds.includes(user.id)) {
+    return res.status(400).json({ error: 'Choose unique users to invite' });
+  }
+  const admin = await prisma.conversationMember.findFirst({
+    where: { conversationId: req.params.id, userId: user.id, status: 'ACCEPTED', role: 'ADMIN', conversation: { type: 'GROUP' } }
+  });
+  if (!admin) return res.status(403).json({ error: 'Only group admins can invite members' });
+  try {
+    const [invitees, existing] = await Promise.all([
+      prisma.user.findMany({ where: { id: { in: parsed.data.userIds } }, select: { id: true } }),
+      prisma.conversationMember.findMany({ where: { conversationId: req.params.id, userId: { in: parsed.data.userIds } } })
+    ]);
+    if (invitees.length !== parsed.data.userIds.length) return res.status(404).json({ error: 'One or more invited users were not found' });
+    const existingById = new Map(existing.map(member => [member.userId, member]));
+    const invitedIds: string[] = [];
+    await prisma.$transaction(async transaction => {
+      for (const invitee of invitees) {
+        const membership = existingById.get(invitee.id);
+        if (membership?.status === 'ACCEPTED' || membership?.status === 'PENDING') continue;
+        if (membership) {
+          await transaction.conversationMember.update({
+            where: { conversationId_userId: { conversationId: req.params.id, userId: invitee.id } },
+            data: { status: 'PENDING', role: 'MEMBER', canSend: true, joinedAt: new Date(), clearedAt: null, deletedAt: null }
+          });
+        } else {
+          await transaction.conversationMember.create({
+            data: { conversationId: req.params.id, userId: invitee.id, status: 'PENDING', role: 'MEMBER' }
+          });
+        }
+        invitedIds.push(invitee.id);
+      }
+    });
+    for (const inviteeId of invitedIds) io.to(`user:${inviteeId}`).emit('group:invitation:new', { conversationId: req.params.id });
+    await notifyGroupMembers(req.params.id, 'group:updated', { conversationId: req.params.id });
+    res.json({ invitedUserIds: invitedIds });
+  } catch (error) {
+    console.error('Unable to invite group members', error);
+    res.status(500).json({ error: 'Unable to invite group members' });
+  }
+});
+app.patch('/api/groups/:id', async (req, res) => {
+  const user = auth(req.headers.authorization?.replace(/^Bearer /, ''));
+  if (!user) return res.status(401).json({ error: 'Unauthorized' });
+  const parsed = z.object({
+    name: z.string().trim().min(1).max(80).optional(),
+    icon: z.string().min(1).max(16).optional(),
+    color: z.string().regex(/^#[0-9A-Fa-f]{6}$/).optional()
+  }).strict().refine(value => Object.keys(value).length > 0).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Provide a valid group name, icon, or color' });
+  const admin = await prisma.conversationMember.findFirst({
+    where: { conversationId: req.params.id, userId: user.id, status: 'ACCEPTED', role: 'ADMIN', conversation: { type: 'GROUP' } }
+  });
+  if (!admin) return res.status(403).json({ error: 'Only group admins can edit group details' });
+  try {
+    const group = await prisma.conversation.update({ where: { id: req.params.id }, data: parsed.data });
+    await notifyGroupMembers(group.id, 'group:updated', { conversationId: group.id });
+    res.json(group);
+  } catch (error) {
+    console.error('Unable to edit group', error);
+    res.status(500).json({ error: 'Unable to edit group' });
+  }
+});
+app.patch('/api/groups/:id/members/:memberId', async (req, res) => {
+  const user = auth(req.headers.authorization?.replace(/^Bearer /, ''));
+  if (!user) return res.status(401).json({ error: 'Unauthorized' });
+  const parsed = z.object({ role: z.enum(['MEMBER', 'ADMIN']).optional(), canSend: z.boolean().optional() })
+    .strict().refine(value => Object.keys(value).length > 0).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Provide a valid group role or sending permission' });
+  const admin = await prisma.conversationMember.findFirst({
+    where: { conversationId: req.params.id, userId: user.id, status: 'ACCEPTED', role: 'ADMIN', conversation: { type: 'GROUP' } }
+  });
+  if (!admin) return res.status(403).json({ error: 'Only group admins can manage members' });
+  const target = await prisma.conversationMember.findUnique({
+    where: { conversationId_userId: { conversationId: req.params.id, userId: req.params.memberId } }
+  });
+  if (!target || target.status !== 'ACCEPTED') return res.status(404).json({ error: 'Group member not found' });
+  if (target.role === 'ADMIN' && parsed.data.role === 'MEMBER') {
+    const adminCount = await prisma.conversationMember.count({
+      where: { conversationId: req.params.id, status: 'ACCEPTED', role: 'ADMIN' }
+    });
+    if (adminCount <= 1) return res.status(409).json({ error: 'A group must have at least one admin' });
+  }
+  try {
+    await prisma.conversationMember.update({
+      where: { conversationId_userId: { conversationId: req.params.id, userId: req.params.memberId } },
+      data: parsed.data
+    });
+    io.to(`user:${req.params.memberId}`).emit('group:updated', { conversationId: req.params.id });
+    await notifyGroupMembers(req.params.id, 'group:updated', { conversationId: req.params.id });
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Unable to update group member', error);
+    res.status(500).json({ error: 'Unable to update group member' });
+  }
+});
+app.delete('/api/groups/:id/members/:memberId', async (req, res) => {
+  const user = auth(req.headers.authorization?.replace(/^Bearer /, ''));
+  if (!user) return res.status(401).json({ error: 'Unauthorized' });
+  const admin = await prisma.conversationMember.findFirst({
+    where: { conversationId: req.params.id, userId: user.id, status: 'ACCEPTED', role: 'ADMIN', conversation: { type: 'GROUP' } }
+  });
+  if (!admin) return res.status(403).json({ error: 'Only group admins can remove members' });
+  const target = await prisma.conversationMember.findUnique({
+    where: { conversationId_userId: { conversationId: req.params.id, userId: req.params.memberId } }
+  });
+  if (!target) return res.status(404).json({ error: 'Group member not found' });
+  if (target.status === 'ACCEPTED' && target.role === 'ADMIN') {
+    const adminCount = await prisma.conversationMember.count({
+      where: { conversationId: req.params.id, status: 'ACCEPTED', role: 'ADMIN' }
+    });
+    if (adminCount <= 1) return res.status(409).json({ error: 'A group must have at least one admin' });
+  }
+  try {
+    await prisma.$transaction([
+      prisma.messageReceipt.deleteMany({ where: { userId: req.params.memberId, message: { conversationId: req.params.id } } }),
+      prisma.messageReaction.deleteMany({ where: { userId: req.params.memberId, message: { conversationId: req.params.id } } }),
+      prisma.conversationMember.delete({ where: { conversationId_userId: { conversationId: req.params.id, userId: req.params.memberId } } })
+    ]);
+    io.to(`user:${req.params.memberId}`).emit('group:member:removed', { conversationId: req.params.id });
+    await notifyGroupMembers(req.params.id, 'group:updated', { conversationId: req.params.id });
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Unable to remove group member', error);
+    res.status(500).json({ error: 'Unable to remove group member' });
+  }
 });
 app.post('/api/conversations/:id/restore', async (req, res) => {
   const user = auth(req.headers.authorization?.replace(/^Bearer /, '')); if (!user) return res.status(401).json({ error: 'Unauthorized' });
   const where = { conversationId_userId: { conversationId: req.params.id, userId: user.id } };
-  const member = await prisma.conversationMember.findUnique({ where, select: { deletedAt: true } });
-  if (!member) return res.status(403).json({ error: 'Forbidden' });
+  const member = await prisma.conversationMember.findUnique({ where, select: { deletedAt: true, status: true } });
+  if (!member || member.status !== 'ACCEPTED') return res.status(403).json({ error: 'Forbidden' });
   if (member.deletedAt) {
     await prisma.conversationMember.update({ where, data: { deletedAt: null } });
     io.to(`user:${user.id}`).emit('conversation:restored', { conversationId: req.params.id });
@@ -473,8 +1071,8 @@ app.post('/api/conversations/:id/restore', async (req, res) => {
 app.delete('/api/conversations/:id/messages', async (req, res) => {
   const user = auth(req.headers.authorization?.replace(/^Bearer /, '')); if (!user) return res.status(401).json({ error: 'Unauthorized' });
   const where = { conversationId_userId: { conversationId: req.params.id, userId: user.id } };
-  const member = await prisma.conversationMember.findUnique({ where, select: { conversationId: true } });
-  if (!member) return res.status(403).json({ error: 'Forbidden' });
+  const member = await prisma.conversationMember.findUnique({ where, select: { conversationId: true, status: true } });
+  if (!member || member.status !== 'ACCEPTED') return res.status(403).json({ error: 'Forbidden' });
   const clearedAt = new Date();
   await prisma.conversationMember.update({ where, data: { clearedAt } });
   io.to(`user:${user.id}`).emit('conversation:cleared', { conversationId: req.params.id, clearedAt: clearedAt.toISOString() });
@@ -485,9 +1083,10 @@ app.delete('/api/conversations/:id', async (req, res) => {
   try {
     const conversation = await prisma.conversation.findUnique({
       where: { id: req.params.id },
-      include: { members: { select: { userId: true } } }
+      select: { id: true, type: true, members: { select: { userId: true } } }
     });
     if (!conversation || !conversation.members.some(member => member.userId === user.id)) return res.status(403).json({ error: 'Forbidden' });
+    if (conversation.type === 'GROUP') return res.status(409).json({ error: 'Groups cannot be deleted from this menu' });
     const otherIds = conversation.members.filter(member => member.userId !== user.id).map(member => member.userId);
     await prisma.$transaction(async transaction => {
       await transaction.conversationRequest.deleteMany({
@@ -529,7 +1128,7 @@ app.post('/api/conversation-requests', async (req, res) => {
   const [recipient, block, existingConversation, reverseRequest, existingRequest] = await Promise.all([
     prisma.user.findUnique({ where: { id: parsed.data.recipientId }, select: { id: true } }),
     prisma.userBlock.findFirst({ where: { OR: [{ blockerId: user.id, blockedId: parsed.data.recipientId }, { blockerId: parsed.data.recipientId, blockedId: user.id }] } }),
-    prisma.conversation.findFirst({ where: { messages: { some: {} }, OR: [{ request: { is: null } }, { request: { is: { status: 'ACCEPTED' } } }], AND: [{ members: { some: { userId: user.id } } }, { members: { some: { userId: parsed.data.recipientId } } }] } }),
+    prisma.conversation.findFirst({ where: { type: 'DIRECT', messages: { some: {} }, OR: [{ request: { is: null } }, { request: { is: { status: 'ACCEPTED' } } }], AND: [{ members: { some: { userId: user.id } } }, { members: { some: { userId: parsed.data.recipientId } } }] } }),
     prisma.conversationRequest.findUnique({ where: { requesterId_recipientId: { requesterId: parsed.data.recipientId, recipientId: user.id } } }),
     prisma.conversationRequest.findUnique({
       where: { requesterId_recipientId: { requesterId: user.id, recipientId: parsed.data.recipientId } },
@@ -699,6 +1298,7 @@ app.delete('/api/blocks/:userId', async (req, res) => {
         where: {
           senderId: targetId,
           conversation: {
+            type: 'DIRECT',
             AND: [
               { members: { some: { userId: user.id } } },
               { members: { some: { userId: targetId } } }
@@ -744,11 +1344,18 @@ app.delete('/api/blocks/:userId', async (req, res) => {
 });
 app.get('/api/conversations/:id/messages', async (req, res) => {
   const user = auth(req.headers.authorization?.replace(/^Bearer /, '')); if (!user) return res.status(401).json({ error: 'Unauthorized' });
-  const convoId = req.params.id; const allowed = await prisma.conversationMember.findUnique({ where: { conversationId_userId: { conversationId: convoId, userId: user.id } } }); if (!allowed || allowed.deletedAt) return res.status(403).json({ error: 'Forbidden' });
+  const convoId = req.params.id;
+  const allowed = await prisma.conversationMember.findUnique({
+    where: { conversationId_userId: { conversationId: convoId, userId: user.id } },
+    include: { conversation: { select: { type: true } } }
+  });
+  if (!allowed || allowed.deletedAt || allowed.status !== 'ACCEPTED') return res.status(403).json({ error: 'Forbidden' });
+  const isGroup = allowed.conversation.type === 'GROUP';
   const before = req.query.before ? new Date(String(req.query.before)) : undefined; const take = Math.min(Number(req.query.limit || 40), 100);
-  const dateFilter = { ...(before ? { lt: before } : {}), ...(allowed.clearedAt ? { gt: allowed.clearedAt } : {}) };
+  const earliestVisibleAt = isGroup && allowed.joinedAt > (allowed.clearedAt || new Date(0)) ? allowed.joinedAt : allowed.clearedAt;
+  const dateFilter = { ...(before ? { lt: before } : {}), ...(earliestVisibleAt ? { gt: earliestVisibleAt } : {}) };
   const peerMembers = await prisma.conversationMember.findMany({
-    where: { conversationId: convoId, userId: { not: user.id } },
+    where: { conversationId: convoId, userId: { not: user.id }, ...(isGroup ? { status: 'ACCEPTED' } : {}) },
     select: { userId: true }
   });
   const blockedSenders = await prisma.userBlock.findMany({
@@ -759,14 +1366,18 @@ app.get('/api/conversations/:id/messages', async (req, res) => {
     where: {
       conversationId: convoId,
       ...(Object.keys(dateFilter).length ? { createdAt: dateFilter } : {}),
-      OR: [
+      ...(!isGroup ? { OR: [
         { senderId: { notIn: blockedSenders.map(block => block.blockedId) } },
         { receipts: { some: { userId: user.id, deliveredAt: { not: null } } } }
-      ]
+      ] } : {})
     },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     take,
-    include: { receipts: true, reactions: { select: { emoji: true, userId: true } } }
+    include: {
+      receipts: true,
+      reactions: { select: { emoji: true, userId: true } },
+      replyTo: { select: { id: true, clientMessageId: true, conversationId: true, senderId: true, body: true, createdAt: true } }
+    }
   });
   res.json(messages.reverse().map(message => ({ ...message, reactions: summarizeReactions(message.reactions, user.id) })));
 });
@@ -774,21 +1385,79 @@ app.get('/api/conversations/:id/messages', async (req, res) => {
 io.use((socket, next) => { const token = socket.handshake.auth?.token; const user = auth(token); if (!user) return next(new Error('Unauthorized')); socket.data.user = user; next(); });
 io.on('connection', socket => {
   const user = socket.data.user as AuthUser; socket.join(`user:${user.id}`);
-  socket.on('conversation:join', async ({ conversationId }) => { const member = await prisma.conversationMember.findUnique({ where: { conversationId_userId: { conversationId, userId: user.id } } }); if (member) socket.join(`conversation:${conversationId}`); });
+  socket.on('conversation:join', async payload => {
+    const parsed = z.object({ conversationId: z.string().min(1) }).safeParse(payload);
+    if (!parsed.success) return;
+    const member = await prisma.conversationMember.findUnique({
+      where: { conversationId_userId: { conversationId: parsed.data.conversationId, userId: user.id } },
+      select: { status: true, deletedAt: true }
+    });
+    if (member?.status === 'ACCEPTED' && !member.deletedAt) socket.join(`conversation:${parsed.data.conversationId}`);
+  });
   socket.on('message:send', async (payload, ack) => {
-    const data = z.object({ clientMessageId: z.string().uuid(), conversationId: z.string(), body: ENCRYPTED_MESSAGE_SCHEMA }).safeParse(payload);
+    const data = z.object({
+      clientMessageId: z.string().uuid(),
+      conversationId: z.string().min(1),
+      body: z.string().min(1).max(2_000_000),
+      replyToId: z.string().min(1).optional()
+    }).safeParse(payload);
     if (!data.success) return ack?.({ ok: false, error: 'Invalid message' });
-    const member = await prisma.conversationMember.findUnique({ where: { conversationId_userId: { conversationId: data.data.conversationId, userId: user.id } } }); if (!member) return ack?.({ ok: false, error: 'Forbidden' });
+    const member = await prisma.conversationMember.findUnique({
+      where: { conversationId_userId: { conversationId: data.data.conversationId, userId: user.id } },
+      include: { conversation: { select: { type: true } } }
+    });
+    if (!member || member.status !== 'ACCEPTED' || member.deletedAt) return ack?.({ ok: false, error: 'Forbidden' });
+    if (!member.canSend) return ack?.({ ok: false, error: 'An admin has disabled sending messages for your account in this group' });
     try {
-      const members = await prisma.conversationMember.findMany({ where: { conversationId: data.data.conversationId } });
-      const peerIds = members.filter(member => member.userId !== user.id).map(member => member.userId);
-      const blocks = await prisma.userBlock.findMany({
-        where: { OR: [{ blockerId: user.id, blockedId: { in: peerIds } }, { blockedId: user.id, blockerId: { in: peerIds } }] }
+      const members = await prisma.conversationMember.findMany({
+        where: { conversationId: data.data.conversationId, status: 'ACCEPTED' },
+        select: { userId: true }
       });
-      const deliveryPolicy = decideMessageDelivery(user.id, peerIds, blocks);
-      if (deliveryPolicy === 'reject') return ack?.({ ok: false, error: 'Messaging is unavailable for this contact' });
-      const queuedForUnblock = deliveryPolicy === 'queue';
-      const message = await prisma.message.upsert({ where: { senderId_clientMessageId: { senderId: user.id, clientMessageId: data.data.clientMessageId } }, update: {}, create: { clientMessageId: data.data.clientMessageId, conversationId: data.data.conversationId, senderId: user.id, body: data.data.body, receipts: { create: peerIds.map(userId => ({ userId })) } }, include: { receipts: true } });
+      const recipientIds = members.filter(conversationMember => conversationMember.userId !== user.id).map(conversationMember => conversationMember.userId);
+      if (member.conversation.type === 'GROUP') {
+        const groupBody = parseGroupEnvelopes(data.data.body);
+        const encryptedRecipients = groupBody ? Object.keys(groupBody.envelopes) : [];
+        if (!groupBody || encryptedRecipients.length !== members.length || members.some(conversationMember => !groupBody.envelopes[conversationMember.userId])) {
+          return ack?.({ ok: false, error: 'Group message must be encrypted for every accepted member' });
+        }
+      } else if (!ENCRYPTED_MESSAGE_SCHEMA.safeParse(data.data.body).success) {
+        return ack?.({ ok: false, error: 'Invalid encrypted message' });
+      }
+      if (data.data.replyToId) {
+        const replyTarget = await prisma.message.findFirst({
+          where: { id: data.data.replyToId, conversationId: data.data.conversationId },
+          select: { id: true, createdAt: true }
+        });
+        if (!replyTarget) return ack?.({ ok: false, error: 'Reply target not found in this conversation' });
+        if (member.conversation.type === 'GROUP' && replyTarget.createdAt <= member.joinedAt) {
+          return ack?.({ ok: false, error: 'Reply target is not available in your group history' });
+        }
+      }
+      let queuedForUnblock = false;
+      if (member.conversation.type === 'DIRECT') {
+        const blocks = await prisma.userBlock.findMany({
+          where: { OR: [{ blockerId: user.id, blockedId: { in: recipientIds } }, { blockedId: user.id, blockerId: { in: recipientIds } }] }
+        });
+        const deliveryPolicy = decideMessageDelivery(user.id, recipientIds, blocks);
+        if (deliveryPolicy === 'reject') return ack?.({ ok: false, error: 'Messaging is unavailable for this contact' });
+        queuedForUnblock = deliveryPolicy === 'queue';
+      }
+      const message = await prisma.message.upsert({
+        where: { senderId_clientMessageId: { senderId: user.id, clientMessageId: data.data.clientMessageId } },
+        update: {},
+        create: {
+          clientMessageId: data.data.clientMessageId,
+          conversationId: data.data.conversationId,
+          senderId: user.id,
+          body: data.data.body,
+          replyToId: data.data.replyToId,
+          receipts: { create: recipientIds.map(userId => ({ userId })) }
+        },
+        include: {
+          receipts: true,
+          replyTo: { select: { id: true, clientMessageId: true, conversationId: true, senderId: true, body: true, createdAt: true } }
+        }
+      });
       if (queuedForUnblock) {
         ack?.({ ok: true, message });
         return;
@@ -814,18 +1483,22 @@ io.on('connection', socket => {
     try {
       const message = await prisma.message.findFirst({
         where: { id: data.data.messageId, conversation: { members: { some: { userId: user.id } } } },
-        select: { id: true, conversationId: true, createdAt: true, senderId: true }
+        select: { id: true, conversationId: true, createdAt: true, senderId: true, conversation: { select: { type: true } } }
       });
       if (!message) return ack?.({ ok: false, error: 'Message not found' });
-      const block = await prisma.userBlock.findFirst({
-        where: { OR: [{ blockerId: user.id, blockedId: message.senderId }, { blockerId: message.senderId, blockedId: user.id }] }
-      });
-      if (block) return ack?.({ ok: false, error: 'Reactions are unavailable while this user is blocked.' });
+      if (message.conversation.type === 'DIRECT') {
+        const block = await prisma.userBlock.findFirst({
+          where: { OR: [{ blockerId: user.id, blockedId: message.senderId }, { blockerId: message.senderId, blockedId: user.id }] }
+        });
+        if (block) return ack?.({ ok: false, error: 'Reactions are unavailable while this user is blocked.' });
+      }
       const member = await prisma.conversationMember.findUnique({
         where: { conversationId_userId: { conversationId: message.conversationId, userId: user.id } },
-        select: { clearedAt: true, deletedAt: true }
+        select: { status: true, joinedAt: true, clearedAt: true, deletedAt: true }
       });
-      if (!member || member.deletedAt || (member.clearedAt && message.createdAt <= member.clearedAt)) return ack?.({ ok: false, error: 'Message not found' });
+      if (!member || member.status !== 'ACCEPTED' || member.deletedAt ||
+          (message.conversation.type === 'GROUP' && message.createdAt <= member.joinedAt) ||
+          (member.clearedAt && message.createdAt <= member.clearedAt)) return ack?.({ ok: false, error: 'Message not found' });
 
       const where = { messageId_userId_emoji: { messageId: message.id, userId: user.id, emoji: data.data.emoji } };
       const existing = await prisma.messageReaction.deleteMany({ where: where.messageId_userId_emoji });
@@ -838,7 +1511,7 @@ io.on('connection', socket => {
       }
       const [reactions, members] = await Promise.all([
         prisma.messageReaction.findMany({ where: { messageId: message.id }, select: { emoji: true, userId: true } }),
-        prisma.conversationMember.findMany({ where: { conversationId: message.conversationId }, select: { userId: true } })
+        prisma.conversationMember.findMany({ where: { conversationId: message.conversationId, status: 'ACCEPTED' }, select: { userId: true } })
       ]);
       for (const conversationMember of members) {
         io.to(`user:${conversationMember.userId}`).emit('reaction:update', {
@@ -858,13 +1531,15 @@ io.on('connection', socket => {
     try {
       const existingReceipt = await prisma.messageReceipt.findUnique({
         where: { messageId_userId: { messageId: data.data.messageId, userId: user.id } },
-        include: { message: { select: { senderId: true } } }
+        include: { message: { select: { senderId: true, conversation: { select: { type: true } } } } }
       });
       if (!existingReceipt) return;
-      const block = await prisma.userBlock.findUnique({
-        where: { blockerId_blockedId: { blockerId: user.id, blockedId: existingReceipt.message.senderId } }
-      });
-      if (block && !existingReceipt.deliveredAt) return;
+      if (existingReceipt.message.conversation.type === 'DIRECT') {
+        const block = await prisma.userBlock.findUnique({
+          where: { blockerId_blockedId: { blockerId: user.id, blockedId: existingReceipt.message.senderId } }
+        });
+        if (block && !existingReceipt.deliveredAt) return;
+      }
       const receipt = await prisma.messageReceipt.update({
         where: { messageId_userId: { messageId: data.data.messageId, userId: user.id }, deliveredAt: null },
         data: { deliveredAt: new Date() },
@@ -888,11 +1563,12 @@ io.on('connection', socket => {
         where: {
           id: { in: parsed.data.messageIds },
           senderId: { not: user.id },
-          conversation: { members: { some: { userId: user.id } } },
+          conversation: { members: { some: { userId: user.id, status: 'ACCEPTED', deletedAt: null } } },
           receipts: { some: { userId: user.id, readAt: null } },
           OR: [
             { senderId: { notIn: blockedSenderIds } },
-            { receipts: { some: { userId: user.id, deliveredAt: { not: null }, readAt: null } } }
+            { receipts: { some: { userId: user.id, deliveredAt: { not: null }, readAt: null } } },
+            { conversation: { type: 'GROUP' } }
           ]
         },
         select: { id: true, senderId: true, conversationId: true }

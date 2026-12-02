@@ -3,7 +3,9 @@ const DATABASE_VERSION = 1;
 const IDENTITY_STORE = 'identities';
 const PEER_KEY_STORE = 'peer-keys';
 export const ENCRYPTED_MESSAGE_PREFIX = 'hb-e2ee:v1:';
+export const GROUP_ENCRYPTED_MESSAGE_PREFIX = 'hb-e2ee-group:v1:';
 const encoder = new TextEncoder();
+const messageKeyCache = new WeakMap<CryptoKey, Map<string, Promise<CryptoKey>>>();
 
 export type EncryptionPublicKey = {
   kty: 'EC';
@@ -269,6 +271,23 @@ export async function unlockWrappedIdentity(
   return { userId, privateKey, publicKey };
 }
 
+export async function rewrapPrivateKey(
+  userId: string,
+  value: unknown,
+  publicKeyValue: unknown,
+  currentPassword: string,
+  newPassword: string
+): Promise<WrappedPrivateKey> {
+  const wrappedPrivateKey = parseWrappedPrivateKey(value);
+  const publicKey = parseEncryptionPublicKey(publicKeyValue);
+  const pkcs8 = await decryptWrappedPrivateKey(userId, wrappedPrivateKey, publicKey, currentPassword);
+  try {
+    return await wrapPrivateKey(userId, publicKey, pkcs8, newPassword);
+  } finally {
+    new Uint8Array(pkcs8).fill(0);
+  }
+}
+
 export async function migrateLegacyWrappedIdentity(
   userId: string,
   value: unknown,
@@ -347,16 +366,34 @@ function contextData(context: EncryptionContext) {
 
 async function deriveMessageKey(identity: EncryptionIdentity, peerKey: EncryptionPublicKey, senderId: string, recipientId: string) {
   if (identity.userId !== senderId && identity.userId !== recipientId) throw new Error('Encryption identity does not match the message participants');
-  const publicKey = await crypto.subtle.importKey('jwk', peerKey, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
-  const sharedSecret = await crypto.subtle.deriveBits({ name: 'ECDH', public: publicKey }, identity.privateKey, 256);
-  const keyMaterial = await crypto.subtle.importKey('raw', sharedSecret, 'HKDF', false, ['deriveKey']);
   const participants = [senderId, recipientId].sort().join(':');
-  return crypto.subtle.deriveKey({
-    name: 'HKDF',
-    hash: 'SHA-256',
-    salt: encoder.encode('HelloBuddy E2EE salt v1'),
-    info: encoder.encode(`${ENCRYPTED_MESSAGE_PREFIX}${participants}`)
-  }, keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  let identityCache = messageKeyCache.get(identity.privateKey);
+  if (!identityCache) {
+    identityCache = new Map();
+    messageKeyCache.set(identity.privateKey, identityCache);
+  }
+  const cacheKey = `${participants}:${peerKey.x}:${peerKey.y}`;
+  const cachedKey = identityCache.get(cacheKey);
+  if (cachedKey) return cachedKey;
+
+  const keyPromise = (async () => {
+    const publicKey = await crypto.subtle.importKey('jwk', peerKey, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+    const sharedSecret = await crypto.subtle.deriveBits({ name: 'ECDH', public: publicKey }, identity.privateKey, 256);
+    const keyMaterial = await crypto.subtle.importKey('raw', sharedSecret, 'HKDF', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: encoder.encode('HelloBuddy E2EE salt v1'),
+      info: encoder.encode(`${ENCRYPTED_MESSAGE_PREFIX}${participants}`)
+    }, keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  })();
+  identityCache.set(cacheKey, keyPromise);
+  try {
+    return await keyPromise;
+  } catch (error) {
+    if (identityCache.get(cacheKey) === keyPromise) identityCache.delete(cacheKey);
+    throw error;
+  }
 }
 
 export async function encryptText(plaintext: string, identity: EncryptionIdentity, peerKey: EncryptionPublicKey, context: EncryptionContext) {

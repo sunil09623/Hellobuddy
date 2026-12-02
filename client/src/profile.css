@@ -831,3 +831,41 @@
     padding: 24px;
   }
 }
+
+.profile-password-section {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 12px;
+  padding: 18px;
+  border: 1px solid #e8e4ef;
+  border-radius: 14px;
+  background: #faf9fc;
+}
+
+.profile-password-section h2 {
+  margin: 0;
+  color: #2a2435;
+  font-size: 16px;
+}
+
+.profile-password-button {
+  justify-self: start;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 9px;
+  background: #5524c8;
+  color: #fff;
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.profile-password-button:disabled {
+  cursor: not-allowed;
+  opacity: .55;
+}
+
+.profile-password-section > small {
+  color: #747e8e;
+  font-size: 12px;
+}

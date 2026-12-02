@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { CalendarDays, Camera, ChevronDown, ChevronLeft, ChevronRight, ShieldCheck, X } from 'lucide-react';
 import { API } from '../config';
+import { parseEncryptionPublicKey, rewrapPrivateKey, type WrappedPrivateKey } from '../e2ee';
 import type { Gender, RelationshipStatus, User } from '../types';
 import '../profile.css';
 
@@ -136,6 +137,10 @@ export function ProfileEditor({ user, token, onCancel, onUserChange, onTokenChan
   const [emailVerified, setEmailVerified] = useState(false);
   const [emailBusy, setEmailBusy] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -328,6 +333,52 @@ export function ProfileEditor({ user, token, onCancel, onUserChange, onTokenChan
     }
   }
 
+  async function changePassword() {
+    if (newPassword.length < 10) {
+      setError('Your new password must be at least 10 characters.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError('The new passwords do not match.');
+      return;
+    }
+    setPasswordBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const keyResponse = await fetch(`${API}/api/users/me/encryption-key`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const keyData = await keyResponse.json().catch(() => ({})) as {
+        publicKey?: unknown;
+        wrappedPrivateKey?: WrappedPrivateKey | null;
+        error?: string;
+      };
+      if (!keyResponse.ok) throw new Error(keyData.error || 'Unable to load your encryption key');
+      let encryptionUpdate: { publicKey: ReturnType<typeof parseEncryptionPublicKey>; wrappedPrivateKey: WrappedPrivateKey } | Record<string, never> = {};
+      if (keyData.publicKey && keyData.wrappedPrivateKey) {
+        const publicKey = parseEncryptionPublicKey(keyData.publicKey);
+        const wrappedPrivateKey = await rewrapPrivateKey(user.id, keyData.wrappedPrivateKey, publicKey, currentPassword, newPassword);
+        encryptionUpdate = { publicKey, wrappedPrivateKey };
+      }
+      const response = await fetch(`${API}/api/users/me/password`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ currentPassword, newPassword, ...encryptionUpdate })
+      });
+      const data = await response.json().catch(() => ({})) as { message?: string; error?: string };
+      if (!response.ok) throw new Error(data.error || 'Unable to update password');
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setNotice(data.message || 'Password updated successfully.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update password');
+    } finally {
+      setPasswordBusy(false);
+    }
+  }
+
   return (
     <main className="profile-page">
       <section className="profile-editor">
@@ -395,6 +446,31 @@ export function ProfileEditor({ user, token, onCancel, onUserChange, onTokenChan
                 </div>}
                 {emailChanged && <small>Changing your email requires a one-time verification code.</small>}
               </div>
+              <section className="profile-password-section" aria-labelledby="profile-password-title">
+                <h2 id="profile-password-title">Change password</h2>
+                <label className="profile-field">
+                  <span>Current password</span>
+                  <input type="password" autoComplete="current-password" value={currentPassword} onChange={event => setCurrentPassword(event.target.value)} onKeyDown={event => {
+                    if (event.key === 'Enter') { event.preventDefault(); void changePassword(); }
+                  }} maxLength={100}/>
+                </label>
+                <label className="profile-field">
+                  <span>New password</span>
+                  <input type="password" autoComplete="new-password" value={newPassword} onChange={event => setNewPassword(event.target.value)} onKeyDown={event => {
+                    if (event.key === 'Enter') { event.preventDefault(); void changePassword(); }
+                  }} minLength={10} maxLength={100}/>
+                </label>
+                <label className="profile-field">
+                  <span>Confirm new password</span>
+                  <input type="password" autoComplete="new-password" value={confirmPassword} onChange={event => setConfirmPassword(event.target.value)} onKeyDown={event => {
+                    if (event.key === 'Enter') { event.preventDefault(); void changePassword(); }
+                  }} minLength={10} maxLength={100}/>
+                </label>
+                <button type="button" className="profile-password-button" onClick={() => void changePassword()} disabled={passwordBusy || !currentPassword || !newPassword || !confirmPassword}>
+                  {passwordBusy ? 'Updating…' : 'Update password'}
+                </button>
+                <small>Forgot your current password? Sign out and use “Forgot password?” to reset it by email.</small>
+              </section>
               <label className="profile-field">
                 <span>Phone number</span>
                 <input type="tel" value={phoneNumber} onChange={event => setPhoneNumber(event.target.value)} maxLength={24} pattern="\\+?[0-9().\\-\\s]*" autoComplete="tel" placeholder="+1 555 123 4567"/>

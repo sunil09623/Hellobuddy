@@ -1,5 +1,6 @@
 import type { FormEvent } from 'react';
 import { AuthShell } from './AuthShell';
+import { AuthProviders } from './AuthProviders';
 
 type LoginProps = {
   email: string;
@@ -11,10 +12,12 @@ type LoginProps = {
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   onRegister: () => void;
   onForgotPassword: () => void;
+  googleEnabled: boolean;
+  facebookEnabled: boolean;
 };
 
 export function Login({
-  email, password, busy, error, onEmailChange, onPasswordChange, onSubmit, onRegister, onForgotPassword
+  email, password, busy, error, onEmailChange, onPasswordChange, onSubmit, onRegister, onForgotPassword, googleEnabled, facebookEnabled
 }: LoginProps) {
   return (
     <AuthShell title="Welcome back" subtitle="Log in to continue your conversations.">
@@ -28,6 +31,7 @@ export function Login({
         <button type="button" className="link-button" onClick={onForgotPassword}>Forgot password?</button>
         <button type="button" className="link-button" onClick={onRegister}>New to HeyBuddy? Create account</button>
       </form>
+      <AuthProviders google={googleEnabled} facebook={facebookEnabled}/>
     </AuthShell>
   );
 }

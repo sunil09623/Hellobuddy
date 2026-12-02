@@ -11,6 +11,23 @@ enum ConversationRequestStatus {
   ACCEPTED
   DECLINED
 }
+enum ConversationType {
+  DIRECT
+  GROUP
+}
+enum GroupMemberStatus {
+  PENDING
+  ACCEPTED
+  DECLINED
+}
+enum GroupRole {
+  MEMBER
+  ADMIN
+}
+enum OAuthProvider {
+  GOOGLE
+  FACEBOOK
+}
 enum Gender {
   FEMALE
   MALE
@@ -41,6 +58,8 @@ model User {
   passwordHash String
   createdAt DateTime @default(now())
   emailVerification EmailVerification?
+  passwordResetVerification PasswordResetVerification?
+  oauthAccounts OAuthAccount[]
   sentMessages Message[] @relation("SentMessages")
   reactions MessageReaction[]
   receipts MessageReceipt[]
@@ -49,6 +68,35 @@ model User {
   receivedRequests ConversationRequest[] @relation("RequestRecipient")
   blocksCreated UserBlock[] @relation("Blocker")
   blocksReceived UserBlock[] @relation("Blocked")
+}
+model RegistrationVerification {
+  email String @id
+  username String @unique
+  passwordHash String
+  codeHash String
+  expiresAt DateTime
+  lastSentAt DateTime @default(now())
+  attempts Int @default(0)
+  @@index([expiresAt])
+}
+model PasswordResetVerification {
+  userId String @id
+  codeHash String
+  expiresAt DateTime
+  lastSentAt DateTime @default(now())
+  attempts Int @default(0)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@index([expiresAt])
+}
+model OAuthAccount {
+  id String @id @default(cuid())
+  provider OAuthProvider
+  providerUserId String
+  userId String
+  createdAt DateTime @default(now())
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@unique([provider, providerUserId])
+  @@index([userId])
 }
 model EmailVerification {
   userId String @id
@@ -64,6 +112,10 @@ model EmailVerification {
 }
 model Conversation {
   id String @id @default(cuid())
+  type ConversationType @default(DIRECT)
+  name String? @db.VarChar(80)
+  icon String @default("👥") @db.VarChar(16)
+  color String @default("#5524c8") @db.VarChar(7)
   createdAt DateTime @default(now())
   members ConversationMember[]
   messages Message[]
@@ -97,6 +149,9 @@ model UserBlock {
 model ConversationMember {
   conversationId String
   userId String
+  status GroupMemberStatus @default(ACCEPTED)
+  role GroupRole @default(MEMBER)
+  canSend Boolean @default(true)
   joinedAt DateTime @default(now())
   clearedAt DateTime?
   deletedAt DateTime?
@@ -104,6 +159,8 @@ model ConversationMember {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
   @@id([conversationId, userId])
   @@index([userId])
+  @@index([userId, status])
+  @@index([conversationId, status])
 }
 model Message {
   id String @id @default(cuid())
@@ -111,14 +168,18 @@ model Message {
   conversationId String
   senderId String
   body String @db.Text
+  replyToId String?
   createdAt DateTime @default(now())
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   sender User @relation("SentMessages", fields: [senderId], references: [id], onDelete: Cascade)
+  replyTo Message? @relation("MessageReplies", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies Message[] @relation("MessageReplies")
   receipts MessageReceipt[]
   reactions MessageReaction[]
   @@unique([senderId, clientMessageId])
   @@index([conversationId, createdAt, id])
   @@index([senderId, createdAt])
+  @@index([replyToId])
 }
 model MessageReaction {
   messageId String

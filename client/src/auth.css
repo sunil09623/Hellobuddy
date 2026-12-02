@@ -1,0 +1,53 @@
+.auth-providers {
+  display: grid;
+  gap: 12px;
+  width: 100%;
+}
+
+.auth-provider-separator {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: #858093;
+  font-size: 12px;
+}
+
+.auth-provider-separator::before,
+.auth-provider-separator::after {
+  height: 1px;
+  flex: 1;
+  background: #ece9f1;
+  content: '';
+}
+
+.auth-provider-buttons {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 9px;
+}
+
+.authcard .auth-provider-button {
+  height: 44px;
+  margin: 0;
+  padding: 0 10px;
+  border: 1px solid #e4dfeb;
+  background: #fff;
+  box-shadow: none;
+  color: #393244;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.authcard .auth-provider-button:hover {
+  background: #f8f6fb;
+}
+
+.auth-notice {
+  padding: 10px;
+  border-radius: 9px;
+  background: #effaf3;
+  color: #28764a;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}

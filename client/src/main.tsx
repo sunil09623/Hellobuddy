@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Dashboard } from './components/Dashboard';
 import { ForgotPassword } from './components/ForgotPassword';
@@ -7,6 +7,7 @@ import { Register } from './components/Register';
 import { SharedProfile } from './components/SharedProfile';
 import { API } from './config';
 import type { Gender, RelationshipStatus, User } from './types';
+import './auth.css';
 import './style.css';
 import './theme.css';
 
@@ -60,13 +61,65 @@ function App() {
   const [email, setEmail] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [registrationCode, setRegistrationCode] = useState('');
+  const [registrationCodeSent, setRegistrationCodeSent] = useState(false);
   const [encryptionLoginPassword, setEncryptionLoginPassword] = useState<string | null>(null);
   const [authScreen, setAuthScreen] = useState<AuthScreen>('login');
   const [authError, setAuthError] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
+  const [authNotice, setAuthNotice] = useState('');
+  const [authProviders, setAuthProviders] = useState({ google: false, facebook: false });
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetch(`${API}/api/auth/providers`)
+      .then(async response => {
+        const data = await response.json() as { google?: boolean; facebook?: boolean };
+        if (response.ok && !cancelled) setAuthProviders({ google: Boolean(data.google), facebook: Boolean(data.facebook) });
+      })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    const fragment = new URLSearchParams(window.location.hash.slice(1));
+    const oauthToken = fragment.get('oauth_token');
+    const oauthError = fragment.get('oauth_error');
+    if (!oauthToken && !oauthError) return;
+    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+    if (oauthError) {
+      setAuthError('Social sign-in could not be completed. Please try again.');
+      return;
+    }
+    if (!oauthToken) return;
+    let cancelled = false;
+    setAuthBusy(true);
+    void fetch(`${API}/api/users/me`, { headers: { Authorization: `Bearer ${oauthToken}` } })
+      .then(async response => {
+        const data = await response.json().catch(() => ({})) as { user?: User; error?: string };
+        if (!response.ok || !data.user) throw new Error(data.error || 'Unable to load your account');
+        if (cancelled) return;
+        sessionStorage.setItem(USER_STORAGE_KEY, JSON.stringify(data.user));
+        sessionStorage.setItem(TOKEN_STORAGE_KEY, oauthToken);
+        setEncryptionLoginPassword(null);
+        setSession({ user: data.user, token: oauthToken });
+      })
+      .catch(err => {
+        if (!cancelled) setAuthError(err instanceof Error ? err.message : 'Social sign-in failed');
+      })
+      .finally(() => {
+        if (!cancelled) setAuthBusy(false);
+      });
+    return () => { cancelled = true; };
+  }, []);
 
   function showAuthScreen(screen: AuthScreen) {
     setAuthError('');
+    setAuthNotice('');
+    if (screen !== 'register') {
+      setRegistrationCode('');
+      setRegistrationCodeSent(false);
+    }
     setAuthScreen(screen);
   }
 
@@ -76,9 +129,10 @@ function App() {
     setAuthBusy(true);
     try {
       const payload = route === 'register'
-        ? { email: email.trim().toLowerCase(), username: username.trim(), password }
+        ? { email: email.trim().toLowerCase(), code: registrationCode.trim() }
         : { email: email.trim().toLowerCase(), password };
-      const response = await fetch(`${API}/api/auth/${route}`, {
+      const endpoint = route === 'register' ? '/api/auth/register/verify' : `/api/auth/${route}`;
+      const response = await fetch(`${API}${endpoint}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -91,12 +145,43 @@ function App() {
       sessionStorage.setItem(TOKEN_STORAGE_KEY, data.token);
       setSession({ user: data.user, token: data.token });
       setPassword('');
+      setRegistrationCodeSent(false);
+      setRegistrationCode('');
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Authentication failed';
       setAuthError(message.includes('fetch') ? `Cannot reach HeyBuddy server at ${API}. Start the backend and database first.` : message);
     } finally {
       setAuthBusy(false);
     }
+  }
+
+  async function requestRegistrationCode(event?: FormEvent<HTMLFormElement>) {
+    event?.preventDefault();
+    setAuthError('');
+    setAuthNotice('');
+    setAuthBusy(true);
+    try {
+      const response = await fetch(`${API}/api/auth/register/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: email.trim().toLowerCase(), username: username.trim(), password })
+      });
+      const data = await response.json().catch(() => ({})) as { message?: string; error?: string };
+      if (!response.ok) throw new Error(data.error || `Unable to send verification code (${response.status})`);
+      setRegistrationCodeSent(true);
+      setAuthNotice(data.message || 'Check your email for the verification code.');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to send verification code');
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  function changeRegistrationDetails() {
+    setRegistrationCode('');
+    setRegistrationCodeSent(false);
+    setAuthNotice('');
+    setAuthError('');
   }
 
   function logout() {
@@ -137,13 +222,22 @@ function App() {
       email={email}
       username={username}
       password={password}
+      verificationCode={registrationCode}
+      codeSent={registrationCodeSent}
       busy={authBusy}
       error={authError}
+      notice={authNotice}
       onEmailChange={setEmail}
       onUsernameChange={setUsername}
       onPasswordChange={setPassword}
+      onVerificationCodeChange={setRegistrationCode}
+      onRequestCode={event => void requestRegistrationCode(event)}
+      onResendCode={() => void requestRegistrationCode()}
       onSubmit={event => submitAuth(event, 'register')}
+      onChangeDetails={changeRegistrationDetails}
       onLogin={() => showAuthScreen('login')}
+      googleEnabled={authProviders.google}
+      facebookEnabled={authProviders.facebook}
     />;
   }
 
@@ -161,6 +255,8 @@ function App() {
     onSubmit={event => submitAuth(event, 'login')}
     onRegister={() => showAuthScreen('register')}
     onForgotPassword={() => showAuthScreen('forgot-password')}
+    googleEnabled={authProviders.google}
+    facebookEnabled={authProviders.facebook}
   />;
 }
 

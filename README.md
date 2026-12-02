@@ -1,6 +1,6 @@
 # HeyBuddy
 
-A minimal, one-to-one real-time chat MVP. It excludes group chats, attachments, voice/video calls, and push notifications.
+A real-time chat app with direct and end-to-end encrypted group conversations, email-verified account registration, and optional Google/Facebook sign-in. Attachments, voice/video calls, and push notifications are not included.
 
 ## Prerequisites (Windows)
 Install Node.js LTS (npm is bundled) and Docker Desktop. Start Docker Desktop before using the database.
@@ -40,18 +40,26 @@ Vite will print the web address, usually **http://localhost:5173**. API health c
 
 ## Account troubleshooting
 - PostgreSQL must be running and the API must be running for signup/login to work.
-- Registration requires email, username (3–24 letters/numbers/underscores), and password (at least 10 characters).
+- Registration requires email, a unique username (3–24 letters/numbers/underscores), and a password of at least 10 characters; an email OTP must be verified before the account is created.
 - Login requires email and password; username is not required.
+- Forgot-password requests send an email OTP and do not reveal whether an email is registered. Passwords can also be changed from Edit profile.
+- SMTP settings (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, and `SMTP_FROM`) must be configured for registration verification and password resets.
+- Google and Facebook sign-in appear when their OAuth credentials are configured. Set `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` or `FACEBOOK_APP_ID` / `FACEBOOK_APP_SECRET`, plus `SERVER_ORIGIN` for the public API origin. Register these callback URLs with each provider: `SERVER_ORIGIN/api/auth/google/callback` and `SERVER_ORIGIN/api/auth/facebook/callback`.
+- Social sign-in creates a username from the email local part; a numeric suffix is added if that username is already taken. A new social account gets a device-local encryption key; existing encrypted history cannot be restored on a different browser using social sign-in alone.
 - Use a second browser/incognito profile and create another account to test messaging.
 
 ## Mobile UI
-On narrow screens, the contacts list is shown first. Selecting a contact switches to the chat view; the back arrow returns to contacts. Desktop keeps contacts and chat side-by-side.
+On narrow screens, the contacts and groups list is shown first. Selecting a contact or group switches to the chat view; the back arrow returns to the list. Desktop keeps the sidebar and chat side-by-side.
+
+## Groups
+
+Any user can create a group, invite people, and edit its name and emoji/color icon. Invited users must accept before they can read or send messages. Group admins can promote admins, mute/unmute members, remove members, and invite additional people. Group messages are encrypted separately for each accepted member in the browser. Group membership and role changes are enforced by the API.
 
 ## End-to-end encrypted messages
 
 New messages and conversation-request first messages are encrypted in the browser with AES-256-GCM before they are sent to the API. ECDH P-256 and HKDF-SHA-256 derive the shared key. The server stores and relays ciphertext; it does not decrypt message bodies.
 
-Each account has one encryption key pair, generated automatically after login or registration. The private key is wrapped on the client with AES-GCM using a key derived from the user's existing HeyBuddy password (PBKDF2-SHA-256); the server stores only the wrapped ciphertext. Each browser stores a non-exportable local copy in IndexedDB, and a new browser can restore the same account key at login without asking for another passphrase. Because the existing login API receives the password, the server could derive the wrapping key; this protects stored backups from database-only exposure, not from a malicious server. If an account password is reset without access to the old password, its encrypted history cannot be recovered.
+Each password-based account has one encryption key pair, generated automatically after login or registration. The private key is wrapped on the client with AES-GCM using a key derived from the user's HeyBuddy password (PBKDF2-SHA-256); the server stores only the wrapped ciphertext. Each browser stores a non-exportable local copy in IndexedDB, and a new browser can restore the same account key at login. Social-only accounts generate a device-local wrapping secret instead; the saved browser can continue using its key, but another browser cannot restore it. Because the existing login API receives a password, the server could derive password-based wrapping keys; this protects stored backups from database-only exposure, not from a malicious server. If a password-based account password is reset without access to its old wrapping key, its encrypted history cannot be recovered.
 
 Legacy device-only keys are non-exportable and cannot be rewrapped. On rollout, the app automatically creates an account key; existing ciphertext is retained in the database, but old encrypted history cannot be decrypted with the replacement key. Legacy passphrase-wrapped keys are migrated automatically when the login password can unlock them; otherwise they are replaced and their ciphertext is likewise retained but unreadable.
 
