@@ -10,6 +10,7 @@ import { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { usernameCandidateFromEmail } from './auth-helpers.js';
 import { decideMessageDelivery } from './messaging-policy.js';
+import { createOtpCodeSchema, getEmailOtpEnabled, TEST_OTP_CODE } from './otp-mode.js';
 
 const prisma = new PrismaClient();
 const app = express();
@@ -18,6 +19,8 @@ app.use(express.json({ limit: '2mb' }));
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: process.env.CLIENT_ORIGIN, credentials: true } });
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-only-change-me';
+const EMAIL_OTP_ENABLED = getEmailOtpEnabled(process.env);
+const EMAIL_OTP_CODE_SCHEMA = createOtpCodeSchema(EMAIL_OTP_ENABLED);
 const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🎉', '🔥'] as const;
 const ENCRYPTED_MESSAGE_PREFIX = 'hb-e2ee:v1:';
 const GROUP_ENCRYPTED_MESSAGE_PREFIX = 'hb-e2ee-group:v1:';
@@ -106,6 +109,7 @@ const getEmailConfig = (): EmailConfig | null => {
   const from = process.env.RESEND_FROM?.trim();
   return apiKey && from ? { apiKey, from } : null;
 };
+const generateEmailOtpCode = () => EMAIL_OTP_ENABLED ? randomInt(100000, 1000000).toString() : TEST_OTP_CODE;
 async function sendEmail(config: EmailConfig, email: string, subject: string, text: string, html: string) {
   const response = await fetch('https://api.resend.com/emails', {
     method: 'POST',
@@ -121,6 +125,7 @@ async function sendEmail(config: EmailConfig, email: string, subject: string, te
   }
 }
 async function sendEmailCode(email: string, subject: string, heading: string, code: string) {
+  if (!EMAIL_OTP_ENABLED) return true;
   const config = getEmailConfig();
   if (!config) return false;
   await sendEmail(
@@ -158,7 +163,7 @@ app.post('/api/auth/register/request', async (req, res) => {
   if (existing && Date.now() - existing.lastSentAt.getTime() < 60_000) {
     return res.status(429).json({ error: 'Wait before requesting another verification code' });
   }
-  const code = randomInt(100000, 1000000).toString();
+  const code = generateEmailOtpCode();
   const [passwordHash, codeHash] = await Promise.all([bcrypt.hash(parsed.data.password, 12), bcrypt.hash(code, 10)]);
   try {
     if (!await sendEmailCode(email, 'Verify your HeyBuddy account', 'Your HeyBuddy registration code', code)) {
@@ -181,9 +186,9 @@ app.post('/api/auth/register/request', async (req, res) => {
 app.post('/api/auth/register/verify', async (req, res) => {
   const parsed = z.object({
     email: z.string().trim().email().max(254),
-    code: z.string().regex(/^\d{6}$/)
+    code: EMAIL_OTP_CODE_SCHEMA
   }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Enter the email address and six-digit verification code' });
+  if (!parsed.success) return res.status(400).json({ error: 'Enter the email address and verification code' });
   const email = parsed.data.email.toLowerCase();
   const pending = await prisma.registrationVerification.findUnique({ where: { email } });
   if (!pending || pending.expiresAt <= new Date()) return res.status(400).json({ error: 'The registration code is invalid or expired' });
@@ -220,7 +225,7 @@ app.post('/api/auth/password-reset/request', async (req, res) => {
   if (!account) return res.json({ message });
   const existing = await prisma.passwordResetVerification.findUnique({ where: { userId: account.id } });
   if (existing && Date.now() - existing.lastSentAt.getTime() < 60_000) return res.json({ message });
-  const code = randomInt(100000, 1000000).toString();
+  const code = generateEmailOtpCode();
   const codeHash = await bcrypt.hash(code, 10);
   try {
     if (!await sendEmailCode(account.email, 'Reset your HeyBuddy password', 'Your HeyBuddy password reset code', code)) {
@@ -240,10 +245,10 @@ app.post('/api/auth/password-reset/request', async (req, res) => {
 app.post('/api/auth/password-reset/verify', async (req, res) => {
   const parsed = z.object({
     email: z.string().trim().email().max(254),
-    code: z.string().regex(/^\d{6}$/),
+    code: EMAIL_OTP_CODE_SCHEMA,
     password: z.string().min(10).max(100)
   }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Enter a valid email, six-digit code, and password of at least 10 characters' });
+  if (!parsed.success) return res.status(400).json({ error: 'Enter a valid email, verification code, and password of at least 10 characters' });
   const user = await prisma.user.findUnique({ where: { email: parsed.data.email.toLowerCase() }, select: { id: true } });
   if (!user) return res.status(400).json({ error: 'The reset code is invalid or expired' });
   const verification = await prisma.passwordResetVerification.findUnique({ where: { userId: user.id } });
@@ -448,8 +453,9 @@ app.post('/api/users/me/email-verification/request', async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: 'Enter a valid email address' });
   const email = parsed.data.email.toLowerCase();
   if (email === user.email.toLowerCase()) return res.status(400).json({ error: 'Enter a different email address' });
-  const emailConfig = getEmailConfig();
-  if (!emailConfig) return res.status(503).json({ error: 'Email verification is not configured on the server' });
+  if (EMAIL_OTP_ENABLED && !getEmailConfig()) {
+    return res.status(503).json({ error: 'Email verification is not configured on the server' });
+  }
   const emailOwner = await prisma.user.findUnique({ where: { email }, select: { id: true } });
   if (emailOwner && emailOwner.id !== user.id) return res.status(409).json({ error: 'That email address is already in use' });
   const previous = await prisma.emailVerification.findUnique({ where: { userId: user.id } });
@@ -457,16 +463,12 @@ app.post('/api/users/me/email-verification/request', async (req, res) => {
   if (previous && now.getTime() - previous.lastSentAt.getTime() < 60_000) {
     return res.status(429).json({ error: 'Wait before requesting another verification code' });
   }
-  const code = randomInt(100000, 1000000).toString();
+  const code = generateEmailOtpCode();
   const codeHash = await bcrypt.hash(code, 10);
   try {
-    await sendEmail(
-      emailConfig,
-      email,
-      'Your HeyBuddy verification code',
-      `Your HeyBuddy email verification code is ${code}. It expires in 10 minutes.`,
-      `<p>Your HeyBuddy email verification code is <strong>${code}</strong>.</p><p>It expires in 10 minutes.</p>`
-    );
+    if (!await sendEmailCode(email, 'Your HeyBuddy verification code', 'Your HeyBuddy email verification code', code)) {
+      return res.status(503).json({ error: 'Email verification is not configured on the server' });
+    }
     await prisma.emailVerification.upsert({
       where: { userId: user.id },
       create: { userId: user.id, email, codeHash, expiresAt: new Date(now.getTime() + 10 * 60_000), lastSentAt: now },
@@ -481,8 +483,8 @@ app.post('/api/users/me/email-verification/request', async (req, res) => {
 app.post('/api/users/me/email-verification/verify', async (req, res) => {
   const user = auth(req.headers.authorization?.replace(/^Bearer /, ''));
   if (!user) return res.status(401).json({ error: 'Unauthorized' });
-  const parsed = z.object({ email: z.string().trim().email().max(254), code: z.string().regex(/^\d{6}$/) }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Enter the six-digit verification code' });
+  const parsed = z.object({ email: z.string().trim().email().max(254), code: EMAIL_OTP_CODE_SCHEMA }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Enter the verification code' });
   const email = parsed.data.email.toLowerCase();
   const record = await prisma.emailVerification.findUnique({ where: { userId: user.id } });
   if (!record || record.email !== email || record.consumedAt || record.expiresAt <= new Date()) {
